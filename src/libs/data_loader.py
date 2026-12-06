@@ -9,7 +9,7 @@ import glob
 from typing import TypedDict
 
 import numpy as np
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 JST = tz.gettz('Asia/Tokyo')
 UTC = tz.gettz('utc')
@@ -216,8 +216,9 @@ class DataLoader:
             raise ValueError(f"{path}: missing tick columns {sorted(missing)}")
         # Naive CSV times are JST, never UTC. Explicit offsets are respected.
         frame["jst"] = pd.to_datetime(
-            frame["jst"].apply(str2datetime_jst), utc=True
-        ).dt.tz_convert(JST)
+            [str2datetime_jst(value).astimezone(timezone.utc) for value in frame["jst"]],
+            utc=True,
+        ).tz_convert("Asia/Tokyo")
         for name in ("bid", "ask"):
             frame[name] = pd.to_numeric(frame[name], errors="raise")
         if frame[["jst", "bid", "ask"]].isna().any().any() or not np.isfinite(frame[["bid", "ask"]]).all().all():
