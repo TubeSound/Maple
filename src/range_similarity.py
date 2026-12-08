@@ -15,6 +15,12 @@ SIMULATIONS = 1024
 NEIGHBORS = 20
 MIN_SIMILARITY = 5.0
 
+# The prototype's smoothing and half-cycle lengths were set on an 835-point
+# window. Scale them to the 180 observations in each 15-minute tick window.
+PROTOTYPE_SAMPLES = 835
+SMOOTHING_SIGMA = 24 * WINDOW_SAMPLES / PROTOTYPE_SAMPLES
+HALF_CYCLE_STEPS = (80, 175, 270)  # Minimum, mode, maximum on the prototype grid.
+
 
 def sample_bid(path):
     """Return 5-second bid medians indexed by their availability time in JST."""
@@ -29,63 +35,109 @@ def sample_bid(path):
 
 def split_wave(values):
     """Split a completed window into the slow curve and its fast residual."""
-    sigma = WINDOW_SAMPLES * 24 / 835
-    radius = round(4 * sigma)
-    weights = np.exp(-0.5 * (np.arange(-radius, radius + 1) / sigma) ** 2)
-    padded = np.pad(values - values.mean(), radius, mode="reflect")
-    slow = np.convolve(padded, weights / weights.sum(), mode="valid")
-    return slow, values - values.mean() - slow
+    radius = round(4 * SMOOTHING_SIGMA)
+    offsets = np.arange(-radius, radius + 1)
+    weights = np.exp(-0.5 * (offsets / SMOOTHING_SIGMA) ** 2)
+    centered = values - values.mean()
+    padded = np.pad(centered, radius, mode="reflect")
+    slow_wave = np.convolve(padded, weights / weights.sum(), mode="valid")
+    return slow_wave, centered - slow_wave
 
 
 def features(values):
-    slow, fast = split_wave(values)
-    width = max(float(np.ptp(slow)), 1e-9)
-    fast_std = max(float(fast.std()), 1e-9)
+    """Summarize the large wave and its short-term fluctuations in six values."""
+    slow_wave, residual = split_wave(values)
+    wave_width = max(float(np.ptp(slow_wave)), 1e-9)
+    residual_std = max(float(residual.std()), 1e-9)
+
     quarter = len(values) // 4
-    drift = abs(np.median(slow[-quarter:]) - np.median(slow[:quarter])) / width
-    travel = np.abs(np.diff(slow)).sum() / width
-    autocorrelation = (fast[:-1] @ fast[1:]) / max(float(fast @ fast), 1e-18)
-    tail = np.quantile(np.abs(fast), .95) / fast_std
-    return np.array([np.log(width), drift, travel, np.log(fast_std), autocorrelation, tail])
+    first_level = np.median(slow_wave[:quarter])
+    last_level = np.median(slow_wave[-quarter:])
+    drift_ratio = abs(last_level - first_level) / wave_width
+    travel_ratio = np.abs(np.diff(slow_wave)).sum() / wave_width
+
+    lag_one_product = residual[:-1] @ residual[1:]
+    residual_energy = max(float(residual @ residual), 1e-18)
+    lag_one_correlation = lag_one_product / residual_energy
+    tail_ratio = np.quantile(np.abs(residual), .95) / residual_std
+
+    return np.array([
+        np.log(wave_width),
+        drift_ratio,
+        travel_ratio,
+        np.log(residual_std),
+        lag_one_correlation,
+        tail_ratio,
+    ])
 
 
-def generate_ranges(reference, *, seed=20261207, count=SIMULATIONS):
-    """Combine variable-length large waves and empirical AR(2) shocks."""
-    slow, fast = split_wave(reference)
-    predictors = np.column_stack((fast[1:-1], fast[:-2]))
-    phi = np.linalg.lstsq(predictors, fast[2:], rcond=None)[0]
-    if np.max(np.abs(np.roots(np.r_[1, -phi]))) >= 1:
-        raise ValueError("the reference window did not yield a stable short-wave AR(2)")
-    innovations = fast[2:] - predictors @ phi
-    innovations -= innovations.mean()
-    rng = np.random.default_rng(seed)
-    step = np.arange(WINDOW_SAMPLES)
+def _generate_slow_waves(rng, count, target_std):
+    """Interpolate between alternating turns with random timing and height."""
+    steps = np.arange(WINDOW_SAMPLES)
     waves = np.empty((count, WINDOW_SAMPLES))
     for wave in waves:
-        lengths = rng.triangular(80, 175, 270, size=32) * WINDOW_SAMPLES / 835
+        lengths = rng.triangular(*HALF_CYCLE_STEPS, size=32) * WINDOW_SAMPLES / PROTOTYPE_SAMPLES
         lengths *= rng.uniform(1.0, 1.65)
-        turns = -2 * WINDOW_SAMPLES + np.r_[0, np.cumsum(lengths)]
-        signs = rng.choice([-1, 1]) * (-1) ** np.arange(len(turns))
-        levels = signs * rng.lognormal(mean=0.0, sigma=.6, size=len(turns))
-        segment = np.searchsorted(turns, step, side="right") - 1
-        phase = (step - turns[segment]) / lengths[segment]
-        skew = rng.uniform(-.5, .5, size=len(lengths))[segment]
-        eased = (1 - np.cos(np.pi * (phase + skew * phase * (1 - phase)))) / 2
-        wave[:] = levels[segment] + eased * (levels[segment + 1] - levels[segment])
-    # Scale after applying the same filter used for the observed features.
-    simulated_slow_std = np.sqrt(np.mean([split_wave(wave)[0].var() for wave in waves]))
-    waves *= slow.std() / simulated_slow_std
+        # Put time zero inside a longer series instead of starting at a turn.
+        turn_times = -2 * WINDOW_SAMPLES + np.r_[0, np.cumsum(lengths)]
+        signs = rng.choice([-1, 1]) * (-1) ** np.arange(len(turn_times))
+        turn_levels = signs * rng.lognormal(mean=0.0, sigma=.6, size=len(turn_times))
 
+        segment = np.searchsorted(turn_times, steps, side="right") - 1
+        phase = (steps - turn_times[segment]) / lengths[segment]
+        skew = rng.uniform(-.5, .5, size=len(lengths))[segment]
+        curved_phase = phase + skew * phase * (1 - phase)
+        progress = (1 - np.cos(np.pi * curved_phase)) / 2
+        start_level = turn_levels[segment]
+        end_level = turn_levels[segment + 1]
+        wave[:] = start_level + progress * (end_level - start_level)
+
+    # Match the reference scale as measured by the scoring filter.
+    simulated_std = np.sqrt(np.mean([split_wave(wave)[0].var() for wave in waves]))
+    return waves * (target_std / simulated_std)
+
+
+def _fit_ar2(residual):
+    """Estimate the two lag coefficients and recover centered shocks."""
+    predictors = np.column_stack((residual[1:-1], residual[:-2]))
+    observed = residual[2:]
+    coefficients = np.linalg.lstsq(predictors, observed, rcond=None)[0]
+    roots = np.roots(np.r_[1, -coefficients])
+    if np.max(np.abs(roots)) >= 1:
+        raise ValueError("the reference window did not yield a stable short-wave AR(2)")
+    innovations = observed - predictors @ coefficients
+    return coefficients, innovations - innovations.mean()
+
+
+def _generate_ar2_noise(rng, count, coefficients, innovations, target_std):
+    """Resample signed shocks and propagate them through the fitted AR(2)."""
     warmup = 100
     shocks = rng.choice(np.abs(innovations), size=(count, WINDOW_SAMPLES + warmup))
     shocks *= rng.choice([-1, 1], size=shocks.shape)
+
+    first_lag, second_lag = coefficients
     noise = np.zeros_like(shocks)
-    for i in range(2, shocks.shape[1]):
-        noise[:, i] = phi[0] * noise[:, i - 1] + phi[1] * noise[:, i - 2] + shocks[:, i]
+    for step in range(2, shocks.shape[1]):
+        noise[:, step] = (
+            first_lag * noise[:, step - 1]
+            + second_lag * noise[:, step - 2]
+            + shocks[:, step]
+        )
+
     noise = noise[:, warmup:]
-    observed_noise_std = np.sqrt(np.mean([split_wave(row)[1].var() for row in noise]))
-    if observed_noise_std > 0:
-        noise *= fast.std() / observed_noise_std
+    simulated_std = np.sqrt(np.mean([split_wave(row)[1].var() for row in noise]))
+    if simulated_std > 0:
+        noise *= target_std / simulated_std
+    return noise
+
+
+def generate_ranges(reference, *, seed=20261207, count=SIMULATIONS):
+    """Generate ranges around a moving center using a supplied reference window."""
+    slow_wave, residual = split_wave(reference)
+    coefficients, innovations = _fit_ar2(residual)
+    rng = np.random.default_rng(seed)
+    waves = _generate_slow_waves(rng, count, slow_wave.std())
+    noise = _generate_ar2_noise(rng, count, coefficients, innovations, residual.std())
     return waves + noise
 
 
@@ -105,15 +157,20 @@ class RangeSimilarity:
         self.library = (train - self.center) / self.scale
         self.calibration = np.sort([self._distance(f) for f in calibrate])
 
-    def _distance(self, feat):
-        standardized = (feat - self.center) / self.scale
+    def _distance(self, feature_vector):
+        """Mean Euclidean distance to the nearest synthetic reference windows."""
+        standardized = (feature_vector - self.center) / self.scale
         distances = np.linalg.norm(self.library - standardized, axis=1)
-        return np.partition(distances, NEIGHBORS - 1)[:NEIGHBORS].mean()
+        nearest = np.partition(distances, NEIGHBORS - 1)[:NEIGHBORS]
+        return nearest.mean()
 
     def score(self, values):
+        """Return the upper-tail rank of the distance among calibration windows."""
         distance = self._distance(features(values))
-        index = np.searchsorted(self.calibration, distance, side="left")
-        return 100 * (len(self.calibration) - index + 1) / (len(self.calibration) + 1)
+        closer_count = np.searchsorted(self.calibration, distance, side="left")
+        calibration_count = len(self.calibration)
+        at_least_as_far = calibration_count - closer_count
+        return 100 * (at_least_as_far + 1) / (calibration_count + 1)
 
     def scan(self, bid, *, min_similarity=MIN_SIMILARITY):
         """Evaluate at each whole JST minute using only completed samples."""
@@ -147,8 +204,8 @@ def main():
     begin = reference_end - interval
     if reference_end not in reference_bid.index:
         parser.error("--reference-end must be an available five-second sample time")
-    reference = reference_bid.loc[(reference_bid.index > begin) &
-                                  (reference_bid.index <= reference_end)]
+    in_reference = (reference_bid.index > begin) & (reference_bid.index <= reference_end)
+    reference = reference_bid.loc[in_reference]
     try:
         model = RangeSimilarity(reference.to_numpy())
     except ValueError as error:
@@ -157,7 +214,8 @@ def main():
     results = []
     for path in files:
         bid = reference_bid if path == args.reference_csv else sample_bid(path)
-        results.append(model.scan(bid, min_similarity=args.min_similarity).assign(file=path.name))
+        scored = model.scan(bid, min_similarity=args.min_similarity)
+        results.append(scored.assign(file=path.name))
     pd.concat(results, ignore_index=True).to_csv(args.output, index=False)
 
 
